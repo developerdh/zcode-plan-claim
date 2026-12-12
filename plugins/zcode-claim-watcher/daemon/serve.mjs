@@ -7,7 +7,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
 import { startDaemonHttp, daemonPort } from "./http.mjs";
-import { TOOLS, handleToolCall, runRound, loadConfigFile, pluginVersion, getAppVersion, setLoop, log, PID_FILE } from "./mcp.mjs";
+import { TOOLS, handleToolCall, runRound, loadConfigFile, pluginVersion, getAppVersion, setLoop, log, PID_FILE, ensureMigrated } from "./mcp.mjs";
 import { startWatcherLoop } from "./lib/loop.mjs";
 import { planNext } from "./lib/windows.mjs";
 import { isZcodeRunning } from "./lib/procscan.mjs";
@@ -23,6 +23,15 @@ export async function serve({ keepAlive = false } = {}) {
 
   // 版本号解析立即触发但不等待（首次 apiGet 前完成即可）
   getAppVersion();
+
+  // 一次性迁移旧版本数据（幂等；仅复制不删除旧文件，见 lib/paths.mjs ensureMigrated）
+  try {
+    const m = ensureMigrated();
+    if (m.migrated.length) log(`已迁移旧数据: ${m.migrated.join(", ")}`);
+    else if (m.skipped.length) log(`迁移检查完成（无需迁移）: ${m.skipped.join(", ")}`);
+  } catch (e) {
+    log(`迁移检查异常（忽略，继续启动）: ${e?.message ?? e}`);
+  }
 
   const server = await startDaemonHttp({
     port,

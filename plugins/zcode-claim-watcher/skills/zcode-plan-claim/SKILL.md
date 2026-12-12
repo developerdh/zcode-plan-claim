@@ -35,7 +35,8 @@ node scripts/claim.mjs configs   # 查询客户端配置（诊断用）
 node scripts/claim.mjs claim --plan <planId> --captcha-param-file <验证码参数文件>   # 领取
 ```
 
-- 凭证自动从 `~/.zcode/v2/credentials.json` 与同目录 `telemetry-state.json` 读取；明文 JWT 不打印、仅发送至 zcode.z.ai。
+- 数据根：`ZCODE_DATA_BASE_DIR`（表示 `.zcode` 的父目录，与客户端 `getDataBaseDir()` 一致）优先，未设置或为空时回退用户主目录。凭证从 `<数据根>/.zcode/v2/credentials.json` 与同目录 `telemetry-state.json` 读取；明文 JWT 不打印、仅发送至 zcode.z.ai。
+- 本地记录按**账号**分目录：`<数据根>/.zcode/zcode-claim-watcher/accounts/<accountId>/`。账号标识取自解出 JWT payload 的 `sub`（缺失取 `user_id`），同一台电脑换账号登录时各自独立，不会把另一账号的领取记录误判为已领取。所有命令的输出都带 `accountId` 字段。
 - 客户端版本号解析顺序：`ZCODE_APP_VERSION`（任意 `x.y[.z[.w]]` 格式）→ 动态读取已安装客户端 app.asar 内 package.json 的 `version`（如 `3.17.1`）→ 内置回退值。服务端按该版本值做定向过滤：`marketing/touch` 仅对客户端真实版本值下发活动卡片。详见 [references/CLAIM-LOGIC.md](references/CLAIM-LOGIC.md) §6.9~6.11。
 
 ## 失败处理原则

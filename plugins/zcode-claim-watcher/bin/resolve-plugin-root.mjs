@@ -23,12 +23,44 @@ function compareVersion(a, b) {
 //  1) ZCODE_PLUGIN_ROOT 环境变量硬覆盖（非标准安装位置/调试用）
 //  2) 缓存目录 ~/.zcode/cli/plugins/cache/<发布源>/zcode-claim-watcher/<版本> 中
 //     语义化版本最高者（发布源段不假定具体名称）；无版本形态的目录忽略
-// 找不到时抛错（由 launcher 转为退出码 1 与提示），不做其他路径的猜测
+//  3) 2) 无候选时，回退数据根（ZCODE_DATA_BASE_DIR，缺省即 home）下的同名路径
+// 找不到时抛错（由 launcher 转为退出码 1 与提示），不做其他路径的猜测。
+//
+// ⚠️ 这里刻意保持 home 优先：插件安装位置由 ZCode CLI 的 storage.dir 决定（缺省 ~/.zcode），
+// 与 ZCODE_DATA_BASE_DIR 无关。数据文件迁移到数据根不影响安装物——若反过来先查数据根，
+// 现有安装会全部"消失"。第 3) 步只为覆盖"CLI 存储目录被搬到数据根"的场景。
 export function resolvePluginRoot({ home = homedir() } = {}) {
   const override = process.env.ZCODE_PLUGIN_ROOT?.trim();
   if (override) return override;
-  const base = join(home, ".zcode", "cli", "plugins", "cache");
-  let best = null;
+
+  const candidates = [join(home, ".zcode", "cli", "plugins", "cache")];
+  const base = process.env.ZCODE_DATA_BASE_DIR?.trim();
+  if (base) {
+    const fromBase = join(base, ".zcode", "cli", "plugins", "cache");
+    if (!candidates.some((c) => c.toLowerCase() === fromBase.toLowerCase())) candidates.push(fromBase);
+  }
+
+  // 逐根尝试：home 有候选就在 home 内选最高版本，只有 home 完全没有候选时才看数据根。
+  // 不做跨根版本比较——否则数据根里一个更高版本会把 home 的现有安装抢走，等于改变了
+  // "插件装在哪"这件事的语义
+  const searched = [];
+  for (const root of candidates) {
+    searched.push(root);
+    const found = scanCacheRoot(root);
+    if (!found.length) continue;
+    let best = found[0];
+    for (const f of found) if (compareVersion(f.version, best.version) > 0) best = f;
+    return join(best.root, best.publisher, "zcode-claim-watcher", best.version);
+  }
+
+  throw new Error(
+    `未找到已安装的插件缓存（已查找：${searched.join("、")}）。请先安装 zcode-plan-claim 插件，或重跑 /install-zcwatch-cli`,
+  );
+}
+
+// 扫描一个缓存根，返回其中所有 zcode-claim-watcher 版本目录（含所属根，便于跨根比较）
+function scanCacheRoot(base) {
+  const found = [];
   try {
     for (const publisher of readdirSync(base)) {
       let versions;
@@ -39,14 +71,9 @@ export function resolvePluginRoot({ home = homedir() } = {}) {
       }
       for (const v of versions) {
         if (!/^\d+\.\d+/.test(v)) continue;
-        if (!best || compareVersion(v, best.version) > 0) best = { publisher, version: v };
+        found.push({ root: base, publisher, version: v });
       }
     }
   } catch {}
-  if (!best) {
-    throw new Error(
-      `未找到已安装的插件缓存（${base}/<发布源>/zcode-claim-watcher/<版本>）。请先安装 zcode-plan-claim 插件，或重跑 /install-zcwatch-cli`,
-    );
-  }
-  return join(base, best.publisher, "zcode-claim-watcher", best.version);
+  return found;
 }

@@ -19,7 +19,20 @@ import { normalizeConfig } from "./lib/config.mjs";
 import { loadZcodeJwt } from "./lib/credentials.mjs";
 import { appendRound, readRounds, summarize } from "./lib/history.mjs";
 import { sendBotNotification } from "./lib/notify.mjs";
-import { alreadyHandled, loadState, markNotified, markPlan, saveState, shouldNotify, statePath } from "./lib/state.mjs";
+import {
+  ensureAccountDir,
+  ensureMigrated,
+  historyFile,
+  listAccounts,
+  machineConfig,
+  machineLog,
+  pidFile,
+  resolveAccountId,
+  stateFile,
+  telemetryFile,
+  UNKNOWN_ACCOUNT,
+} from "./lib/paths.mjs";
+import { alreadyHandled, loadState, markNotified, markPlan, saveAccountState, shouldNotify } from "./lib/state.mjs";
 
 const SELF_DIR = dirname(fileURLToPath(import.meta.url));
 
@@ -39,10 +52,12 @@ function pluginVersion() {
 }
 
 const BASE = process.env.ZCODE_API_BASE ?? "https://zcode.z.ai";
-const CONFIG_FILE = process.env.ZCODE_CLAIM_WATCHER_CONFIG ?? joinHomedir(".zcode", "zcode-claim-watcher.json");
-const LOG_FILE = joinHomedir(".zcode", "zcode-claim-watcher.log");
-const HISTORY_FILE = joinHomedir(".zcode", "zcode-claim-watcher-history.jsonl");
-const PID_FILE = joinHomedir(".zcode", "zcode-claim-daemon.json");
+// 共享（机器级）文件与账号级文件的位置统一由 lib/paths.mjs 解析：数据根取
+// ZCODE_DATA_BASE_DIR（.zcode 的父目录），未设置回退 homedir()。配置/日志/pid 保持单份，
+// 跟随端口单实例锁；状态与历史按账号分目录（见 openspec change account-scoped-state）
+const CONFIG_FILE = machineConfig();
+const LOG_FILE = machineLog();
+const PID_FILE = pidFile();
 
 // ---------- 客户端版本号解析（与技能 claim.mjs 同口径，细节见 references/CLAIM-LOGIC.md §6.9~6.11） ----------
 // 服务端按"客户端声明的版本号"（app.asar 内 package.json 的 version，三段式如 3.17.1）
@@ -98,27 +113,39 @@ function resetAppVersion() {
   appVersionPromise = null;
 }
 
-function joinHomedir(...parts) {
-  const home = process.env.USERPROFILE ?? process.env.HOME;
-  let p = home.replace(/[\\/]+$/, "");
-  for (const part of parts) p += "/" + part;
-  return p;
-}
-
-function log(msg) {
-  const line = `[${new Date().toISOString()}] ${msg}`;
-  console.error(`[claim-watcher] ${msg}`);
+// 日志行内带账号，便于在单份日志里看清账号切换序列；账号未知时标注为 _unknown
+function log(msg, accountId) {
+  const tag = accountId ? ` [account=${accountId}]` : "";
+  const line = `[${new Date().toISOString()}]${tag} ${msg}`;
+  console.error(`[claim-watcher]${tag} ${msg}`);
   try { appendFileSync(LOG_FILE, line + "\n"); } catch {}
 }
 
+// ---------- 账号解析 ----------
+// 每轮检查解析一次，解析结果在轮内复用（读与写必须落同一账号目录）。daemon 是长驻进程，
+// 不跨轮缓存：用户切号后下一轮自动转向新账号目录。
+async function resolveRoundAccount() {
+  let jwt = null;
+  try {
+    jwt = await loadZcodeJwt();
+  } catch (e) {
+    log(`凭证解密失败，按历史账号兜底: ${e?.message ?? e}`, UNKNOWN_ACCOUNT);
+  }
+  const { accountId, source } = resolveAccountId(jwt);
+  if (source === "unknown") log("警告：无法确定账号，本轮使用 _unknown 目录", accountId);
+  ensureAccountDir(accountId);
+  return { jwt, accountId, source };
+}
+
 // ---------- 只读查询 ----------
-async function apiGet(path, extraHeaders, { retried = false } = {}) {
+async function apiGet(path, extraHeaders, { retried = false, jwt, accountId } = {}) {
   const APP_VERSION = (await getAppVersion()).version;
-  // JWT 解密走共享模块（enc:v1 兼容 + enc:v2：os 来源读系统钥匙串，env 来源管理密文派生）
-  const jwt = await loadZcodeJwt();
-  const telemetry = JSON.parse(readFileSync(process.env.ZCODE_TELEMETRY_FILE ?? joinHomedir(".zcode", "v2", "telemetry-state.json"), "utf8"));
+  // JWT 解密走共享模块（enc:v1 兼容 + enc:v2：os 来源读系统钥匙串，env 来源管理密文派生）；
+  // 轮内已解析时直接复用，避免中途切号导致请求身份与状态目录不一致
+  const token = jwt ?? (await loadZcodeJwt());
+  const telemetry = JSON.parse(readFileSync(telemetryFile(), "utf8"));
   if (!telemetry.deviceMid) throw new Error("telemetry-state.json 中无 deviceMid");
-  const res = await fetch(BASE + path, { headers: { Authorization: `Bearer ${jwt}`, "X-Device-Mid": telemetry.deviceMid, "X-ZCode-App-Version": APP_VERSION, "X-Platform": "windows", ...extraHeaders } });
+  const res = await fetch(BASE + path, { headers: { Authorization: `Bearer ${token}`, "X-Device-Mid": telemetry.deviceMid, "X-ZCode-App-Version": APP_VERSION, "X-Platform": "windows", ...extraHeaders } });
   const text = await res.text();
   let body;
   try { body = JSON.parse(text); } catch { throw new Error(`HTTP ${res.status} 非JSON响应: ${text.slice(0, 200)}`); }
@@ -127,7 +154,7 @@ async function apiGet(path, extraHeaders, { retried = false } = {}) {
     if (!retried) {
       // 版本值可能已过期（ZCode 升级后 env 覆盖/缓存未更新）：重解析一次再试
       resetAppVersion();
-      return apiGet(path, extraHeaders, { retried: true });
+      return apiGet(path, extraHeaders, { retried: true, jwt: token, accountId });
     }
     throw new Error(`接口 ${path} 返回 code=0 但缺 data 字段——版本值 ${APP_VERSION} 下该接口不返回信封（各接口版本口径不一致，可设置 ZCODE_APP_VERSION 换其他版本值）`);
   }
@@ -136,8 +163,8 @@ async function apiGet(path, extraHeaders, { retried = false } = {}) {
 
 // 活动卡片轮询（权威判定源）：解析 claim_zcode_plan 按钮，返回卡片上全部可领套餐（不做本地过滤，
 // 已领取/已通知的去重由 runRound 依据本地状态处理）。卡片类活动不出现在 billing/preview 中。
-async function pollCampaigns() {
-  const data = await apiGet(`/api/v1/marketing/touch?seq=1`, { "X-Client-Language": "zh-CN" });
+async function pollCampaigns(auth) {
+  const data = await apiGet(`/api/v1/marketing/touch?seq=1`, { "X-Client-Language": "zh-CN" }, auth);
   const seen = new Map();
   for (const d of data.deliveries ?? []) {
     const meta = d.banner?.background?.args?.zcode_plan ?? d.banner?.hero?.args?.zcode_plan ?? null;
@@ -167,12 +194,17 @@ function planLabel(plan) {
 
 // ---------- 轮次执行：轮询 → 发现 → bot 渠道通知 ----------
 async function runRound(trigger, roundCount, cfg) {
-  const state = await loadState();
-  const record = { ts: new Date().toISOString(), round: roundCount, trigger, outcome: "empty" };
+  // 账号在轮次入口解析一次：本轮的状态读写、历史追加、日志标注都使用同一账号，
+  // 避免中途切号造成"读 A 写 B"；下一轮会重新解析
+  const auth = await resolveRoundAccount();
+  const { accountId } = auth;
+  const histFile = historyFile(accountId);
+  const state = await loadState(stateFile(accountId));
+  const record = { ts: new Date().toISOString(), round: roundCount, trigger, accountId, outcome: "empty" };
   try {
-    const campaigns = await pollCampaigns();
+    const campaigns = await pollCampaigns(auth);
     if (!campaigns.claimable) {
-      appendRound(HISTORY_FILE, record);
+      appendRound(histFile, record);
       return { ...record, campaigns };
     }
     const best = [...campaigns.plans].sort((a, b) => b.priority - a.priority)[0];
@@ -182,13 +214,13 @@ async function runRound(trigger, roundCount, cfg) {
     if (alreadyHandled(state, best.planId)) {
       record.outcome = "already_claimed";
       record.note = "本地记录已领取过，跳过通知";
-      appendRound(HISTORY_FILE, record);
+      appendRound(histFile, record);
       return { ...record };
     }
     if (!shouldNotify(state, best.planId, "discovered")) {
       record.outcome = "already_notified";
       record.note = "发现通知已发送过，等待用户回复领取";
-      appendRound(HISTORY_FILE, record);
+      appendRound(histFile, record);
       return { ...record };
     }
 
@@ -196,18 +228,18 @@ async function runRound(trigger, roundCount, cfg) {
     const notifyResults = await sendBotNotification({ message: text, channels: cfg?.notify?.channels, failover: cfg?.notify?.failover });
     markNotified(state, best.planId, "discovered");
     markPlan(state, best.planId, { name: best.name, priority: best.priority, discoveredAt: record.ts });
-    await saveState(state);
+    await saveAccountState(state, accountId);
 
     const sent = notifyResults.some((r) => r.ok);
     record.outcome = sent ? "notified" : "notify_failed";
     record.notify = notifyResults;
-    log(`发现可领套餐 ${best.planId}（${best.name}），通知${sent ? "已发送" : "失败"}`);
-    appendRound(HISTORY_FILE, record);
+    log(`发现可领套餐 ${best.planId}（${best.name}），通知${sent ? "已发送" : "失败"}`, accountId);
+    appendRound(histFile, record);
     return { ...record };
   } catch (e) {
     record.outcome = "error";
     record.error = String(e?.message ?? e);
-    appendRound(HISTORY_FILE, record);
+    appendRound(histFile, record);
     return { ...record };
   }
 }
@@ -252,11 +284,29 @@ export function setLoop(l) {
   loop = l;
 }
 
+// 只读诊断用的账号视图：解析当前账号（解析失败可能落到 _unknown），并列出已知账号，
+// 让"查错账号"这类偏差在输出里直接可见
+async function accountView() {
+  let jwt = null;
+  try {
+    jwt = await loadZcodeJwt();
+  } catch {}
+  const { accountId, source } = resolveAccountId(jwt);
+  return {
+    id: accountId,
+    source,
+    displayName: listAccounts().find((a) => a.accountId === accountId)?.displayName ?? null,
+    accounts: listAccounts(),
+  };
+}
+
 async function handleToolCall(name, args = {}) {
   if (name === "watcher_status") {
     const cfg = (await loadConfigFile()).config;
-    const state = await loadState();
-    const stats = summarize(HISTORY_FILE);
+    const account = await accountView();
+    const state = await loadState(stateFile(account.id));
+    const histFile = historyFile(account.id);
+    const stats = summarize(histFile);
     return jsonResult({
       mode: "daemon",
       pid: process.pid,
@@ -264,10 +314,11 @@ async function handleToolCall(name, args = {}) {
       running: Boolean(loop?.running),
       roundCount: loop?.roundCount ?? 0,
       checkInFlight: Boolean(checkInFlight),
+      account,
       config: cfg,
-      history: { total: stats.total, byOutcome: stats.byOutcome, lastRounds: readRounds(HISTORY_FILE, { limit: 3 }).rounds },
+      history: { total: stats.total, byOutcome: stats.byOutcome, lastRounds: readRounds(histFile, { limit: 3 }).rounds },
       plans: planStateView(state),
-      paths: { config: CONFIG_FILE, state: statePath(), history: HISTORY_FILE, log: LOG_FILE, pid: PID_FILE },
+      paths: { config: CONFIG_FILE, state: stateFile(account.id), history: histFile, log: LOG_FILE, pid: PID_FILE },
     });
   }
   if (name === "watcher_config") {
@@ -282,7 +333,9 @@ async function handleToolCall(name, args = {}) {
   }
   if (name === "watcher_history") {
     const limit = Math.max(1, Math.min(100, Math.round(Number(args.limit ?? 10))));
-    return jsonResult({ path: HISTORY_FILE, ...readRounds(HISTORY_FILE, { limit, outcome: args.outcome, since: args.since, until: args.until }) });
+    const account = await accountView();
+    const histFile = historyFile(account.id);
+    return jsonResult({ accountId: account.id, path: histFile, ...readRounds(histFile, { limit, outcome: args.outcome, since: args.since, until: args.until }) });
   }
   if (name === "check_now") {
     if (checkInFlight) return jsonResult({ busy: true, note: "已有检查在执行中" });
@@ -301,4 +354,9 @@ async function handleToolCall(name, args = {}) {
   throw new Error(`未知工具: ${name}`);
 }
 
-export { TOOLS, handleToolCall, runRound, pollCampaigns, loadConfigFile, pluginVersion, getAppVersion, resetAppVersion, log, joinHomedir, CONFIG_FILE, LOG_FILE, HISTORY_FILE, PID_FILE };
+export { TOOLS, handleToolCall, runRound, pollCampaigns, loadConfigFile, pluginVersion, getAppVersion, resetAppVersion, log, ensureMigrated, CONFIG_FILE, LOG_FILE, PID_FILE, resolveConfigPath };
+
+// 供 serve/cli 复用：启动时执行一次迁移（幂等），并暴露实际使用的配置文件路径
+function resolveConfigPath() {
+  return CONFIG_FILE;
+}

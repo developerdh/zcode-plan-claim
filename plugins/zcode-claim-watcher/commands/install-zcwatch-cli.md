@@ -10,6 +10,8 @@ description: 注册全局 zcwatch 命令（可选，供会话外手动管理 dae
 
 插件根目录用 `${CLAUDE_PLUGIN_ROOT}`；若该占位符未展开，则在 `~/.zcode/cli/plugins/cache/` 下定位 `zcode-claim-watcher` 的最新版本目录。非标准安装位置可用 `ZCODE_PLUGIN_ROOT` 环境变量指定。
 
+> **插件安装目录不随 `ZCODE_DATA_BASE_DIR` 迁移**。插件装在哪由 ZCode CLI 的存储目录决定（缺省 `~/.zcode`），与数据文件的数据根是两件事：数据文件（配置、日志、领取状态、轮询历史）会跟随 `ZCODE_DATA_BASE_DIR`，安装缓存不会。只有 `~/.zcode/cli/plugins/cache` 下完全没有候选时，launcher 才回退到数据根下的同名路径。
+
 1. **前置检查**：`node -v`（需 ≥ 18）与 `npm -v` 均可用；任一缺失则报告并结束，不尝试替代方案。
 2. **注册**：`npm install -g "<插件根目录>"`（本地目录安装，零依赖、不访问网络；bin 为插件 package.json 中的 launcher 入口）。
 3. **验证**：运行 `zcwatch status`。输出运行状态或"daemon 未在运行"都算安装成功（判据是命令本身可用，而非退出码）；找不到命令时提示用户重开终端后重试。

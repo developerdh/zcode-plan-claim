@@ -30,6 +30,16 @@ import { homedir, userInfo, platform } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createRequire } from "node:module";
 
+import {
+  credentialsFile,
+  ensureAccountDir,
+  ensureMigrated,
+  resolveAccountId,
+  stateFile,
+  telemetryFile,
+  UNKNOWN_ACCOUNT,
+} from "./paths.mjs";
+
 const BASE = process.env.ZCODE_API_BASE ?? "https://zcode.z.ai";
 const PLATFORM = process.env.ZCODE_PLATFORM ?? "windows";
 
@@ -142,14 +152,10 @@ function fail(msg, code = 4) {
 //     ZCODE_CREDENTIAL_SECRET_FILE 文件 > <凭证目录>/credential-secret 兜底文件
 //     （headless 场景客户端 os 回退创建密钥时写的就是该文件，32~4096 字节）
 function credPath() {
-  return (
-    process.env.ZCODE_CREDENTIALS_FILE ?? join(homedir(), ".zcode", "v2", "credentials.json")
-  );
+  return credentialsFile();
 }
 function telemetryPath() {
-  return (
-    process.env.ZCODE_TELEMETRY_FILE ?? join(homedir(), ".zcode", "v2", "telemetry-state.json")
-  );
+  return telemetryFile();
 }
 function deriveLegacyKey() {
   let secret;
@@ -339,14 +345,31 @@ async function decryptV2(enc, credFile) {
     fail(`enc:v2 AES-256-GCM 解密失败: ${e.message}`);
   }
 }
-async function loadJwt() {
+// 解出 JWT 后一并给出账号标识：本次执行的状态读写都用它寻址，保证请求身份与本地记录同源。
+// 客户端切号瞬间 credentials.json 可能没有可用条目，此时回退上次成功解析的账号（见 paths.mjs）
+async function loadAuth() {
   const credFile = credPath();
   const creds = JSON.parse(await readFile(credFile, "utf8"));
   const enc = creds["zcodejwttoken"];
   if (typeof enc !== "string" || !enc) fail("credentials.json 中无 zcodejwttoken");
-  if (enc.startsWith("enc:v2:")) return await decryptV2(enc, credFile);
-  if (enc.startsWith("enc:v1:")) return decryptV1(enc);
-  fail("credentials.json 凭证格式无法识别（非 enc:v1/enc:v2 前缀），需人工核对协议变更");
+  let jwt;
+  if (enc.startsWith("enc:v2:")) jwt = await decryptV2(enc, credFile);
+  else if (enc.startsWith("enc:v1:")) jwt = decryptV1(enc);
+  else fail("credentials.json 凭证格式无法识别（非 enc:v1/enc:v2 前缀），需人工核对协议变更");
+  const { accountId, source } = resolveAccountId(jwt);
+  if (source === "unknown") {
+    console.error(
+      `[claim] 警告：无法从凭证确定账号标识，本地记录使用 ${UNKNOWN_ACCOUNT} 目录（可能与真实账号分离）`,
+    );
+  } else if (source === "remembered") {
+    console.error(`[claim] 提示：本次凭证无法解析账号标识，沿用上次账号 ${accountId}`);
+  }
+  ensureAccountDir(accountId);
+  return { jwt, accountId, accountSource: source };
+}
+
+async function loadJwt() {
+  return (await loadAuth()).jwt;
 }
 
 async function loadDeviceMid() {
@@ -357,15 +380,14 @@ async function loadDeviceMid() {
 
 // 本地状态文件：记录观测到/领取过的套餐元数据（不含任何凭证），用于跨次运行区分
 // "无活动"与"已领取过"——preview 只列未领套餐，领取后返回空数组，单靠它无法区分两者。
-// 过期记录不长期保留：落盘时统一清理（见 pruneExpiredPlans）
-function statePath() {
-  return (
-    process.env.ZCODE_CLAIM_STATE_FILE ?? join(homedir(), ".zcode", "zcode-plan-claim-state.json")
-  );
+// 位置随账号走（accounts/<accountId>/）：planId 级去重只在同一账号内有意义，混用会把
+// 另一账号的活动误判为已领取。过期记录不长期保留：落盘时统一清理（见 pruneExpiredPlans）
+function statePath(accountId = UNKNOWN_ACCOUNT) {
+  return stateFile(accountId);
 }
-async function loadState() {
+async function loadState(accountId = UNKNOWN_ACCOUNT) {
   try {
-    const s = JSON.parse(await readFile(statePath(), "utf8"));
+    const s = JSON.parse(await readFile(statePath(accountId), "utf8"));
     if (s && typeof s === "object" && s.plans && typeof s.plans === "object") return s;
     console.error("[claim] 警告：状态文件格式异常，忽略并重建");
   } catch (e) {
@@ -385,10 +407,11 @@ function pruneExpiredPlans(state, nowMs = Date.now()) {
     if (Number.isFinite(ends) && ends < nowMs) delete state.plans[planId];
   }
 }
-async function saveState(state) {
+async function saveState(state, accountId = UNKNOWN_ACCOUNT) {
   pruneExpiredPlans(state);
   try {
-    await writeFile(statePath(), JSON.stringify(state, null, 2) + "\n");
+    ensureAccountDir(accountId);
+    await writeFile(statePath(accountId), JSON.stringify(state, null, 2) + "\n");
   } catch (e) {
     console.error(`[claim] 警告：状态文件写入失败（领取历史不持久化）: ${e.message}`);
   }
@@ -431,11 +454,11 @@ function campaignPlanRecord(c) {
   };
 }
 
-async function api(path, { method = "GET", body, captchaParam, extraHeaders } = {}) {
-  const jwt = await loadJwt();
+async function api(path, { method = "GET", body, captchaParam, extraHeaders, auth } = {}) {
+  const a = auth ?? (await loadAuth());
   const mid = await loadDeviceMid();
   const headers = {
-    Authorization: `Bearer ${jwt}`,
+    Authorization: `Bearer ${a.jwt}`,
     "X-Device-Mid": mid,
     "X-ZCode-App-Version": await getAppVersion(),
     "X-Platform": PLATFORM,
@@ -483,13 +506,15 @@ function showPlan(p) {
 
 // 查询已生效套餐（领取后复核到账）：无生效套餐时服务端可能整体省略 data 字段
 async function cmdActive() {
-  const { status, json } = await api(`/api/v1/zcode-plan/billing/current`);
+  const auth = await loadAuth();
+  const { status, json } = await api(`/api/v1/zcode-plan/billing/current`, { auth });
   if (json.code !== 0) fail(`active 失败 HTTP ${status} code=${json.code} ${json.msg ?? ""}`);
   const plans = (json.data?.plans ?? []).map(showPlan);
   console.log(
     JSON.stringify(
       {
         serverTime: json.data?.server_time,
+        accountId: auth.accountId,
         plans,
         ...(!json.data ? { note: "当前无生效套餐（服务端省略 data 字段）" } : {}),
       },
@@ -505,14 +530,17 @@ async function cmdActive() {
 // 退出码（谓词语义）：0=存在可领取活动（situation=campaign_claimable）；
 // 1=查询成功但无可领活动（already_claimed_active/claimed_expired/none）；4=活动卡片查询失败
 async function cmdStatus() {
-  const state = await loadState();
+  // 账号只解析一次：本次执行的状态读写与请求身份必须同源（客户端切号瞬间凭证可能暂缺）
+  const auth = await loadAuth();
+  const { accountId } = auth;
+  const state = await loadState(accountId);
 
   // 权威判定源：活动卡片（失败即无法给出结论，退出码 4）
   let campaigns = [];
   let campaignClaimPlans = []; // 卡片中可发起领取的 {planId, campaignId, priority, meta}
   let serverTimeMs;
   {
-    const mt = await api(`/api/v1/marketing/touch?seq=1`, { extraHeaders: { "X-Client-Language": "zh-CN" } });
+    const mt = await api(`/api/v1/marketing/touch?seq=1`, { extraHeaders: { "X-Client-Language": "zh-CN" }, auth });
     if (mt.json.code !== 0) {
       fail(`status: 活动卡片查询失败 HTTP ${mt.status} code=${mt.json.code} ${mt.json.msg ?? ""}`);
     }
@@ -558,7 +586,7 @@ async function cmdStatus() {
   let activePlans = [];
   let activePlansError = "";
   {
-    const cu = await api(`/api/v1/zcode-plan/billing/current`);
+    const cu = await api(`/api/v1/zcode-plan/billing/current`, { auth });
     if (cu.json.code !== 0) {
       activePlansError = `HTTP ${cu.status} code=${cu.json.code} ${cu.json.msg ?? ""}`;
     } else if (cu.json.data && Array.isArray(cu.json.data.plans)) {
@@ -568,7 +596,7 @@ async function cmdStatus() {
 
   for (const p of activePlans) rememberPlan(state, p, "claim");
   for (const c of campaignById.values()) rememberPlan(state, campaignPlanRecord(c), "campaign");
-  await saveState(state);
+  await saveState(state, accountId);
 
   const activeIds = new Set(activePlans.map((p) => p.planId));
   const claimHistory = Object.values(state.plans)
@@ -605,6 +633,7 @@ async function cmdStatus() {
     JSON.stringify(
       {
         serverTime: serverTimeMs ? new Date(serverTimeMs * 1000).toISOString() : undefined,
+        accountId,
         situation,
         summary,
         recommendedPlanId,
@@ -624,14 +653,19 @@ async function cmdStatus() {
 // 注意：该接口的完整请求规格尚未捕获（客户端可能另有参数），实测 3.14.4 下
 // 脚本请求会得到 3001，属已知坑位（见 references/CLAIM-LOGIC.md §6），正常
 // 领取流程不依赖本命令，直接使用 SKILL.md 中的实测默认场景参数。
-// 读取本地待领记录（零网络）：列出状态文件中已发现未领取的活动
+// 读取本地待领记录（零网络）：列出状态文件中已发现未领取的活动。
+// 仍需解一次凭证来定位账号目录——这是本地 AES 解密，不产生任何网络请求
 async function cmdPending() {
-  const state = await loadState();
+  const auth = await loadAuth();
+  const { accountId } = auth;
+  const state = await loadState(accountId);
   const now = Date.now();
   const pending = Object.values(state.plans ?? {})
     .filter((p) => p && p.discoveredAt && !p.claimedAt && (!p.endsAt || Date.parse(p.endsAt) > now))
     .sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
   console.log(JSON.stringify({
+    accountId,
+    stateFile: statePath(accountId),
     pending: pending.map((p) => ({ planId: p.planId, name: p.name ?? null, priority: p.priority ?? 0, discoveredAt: p.discoveredAt })),
     recommendedPlanId: pending[0]?.planId ?? null,
   }, null, 2));
@@ -639,12 +673,13 @@ async function cmdPending() {
 
 async function cmdConfigs() {
   const appVersion = await getAppVersion();
+  const auth = await loadAuth();
   const { status, json } = await api(
     `/api/v1/client/configs?app_version=${appVersion}&platform=${PLATFORM}`,
-    { extraHeaders: { "X-Client-Language": "zh-CN" } },
+    { extraHeaders: { "X-Client-Language": "zh-CN" }, auth },
   );
   if (json.code !== 0) fail(`configs 失败 HTTP ${status} code=${json.code} ${json.msg ?? ""}`);
-  console.log(JSON.stringify({ captcha: json.data?.configs?.captcha ?? null }, null, 2));
+  console.log(JSON.stringify({ accountId: auth.accountId, captcha: json.data?.configs?.captcha ?? null }, null, 2));
 }
 
 async function cmdClaim(args) {
@@ -670,16 +705,21 @@ async function cmdClaim(args) {
     );
   }
 
+  // 账号与请求身份在入口解析一次，领取成功后写回同一账号目录
+  const auth = await loadAuth();
+  const { accountId } = auth;
   const { status, json } = await api(`/api/v1/zcode-plan/billing/claim`, {
     method: "POST",
     body: { plan_id: planId },
     captchaParam,
+    auth,
   });
   const code = json.code;
   const out = {
     success: code === 0,
     httpStatus: status,
     code,
+    accountId,
     msg: json.msg ?? "",
     message: json.data?.message ?? "",
     plan: json.data?.plan ? showPlan(json.data.plan) : null,
@@ -688,9 +728,9 @@ async function cmdClaim(args) {
   if (code === 0) {
     // 领取成功即写入本地历史，之后即使套餐过期，status 也能报告"已领取过"
     if (json.data?.plan) {
-      const st = await loadState();
+      const st = await loadState(accountId);
       rememberPlan(st, showPlan(json.data.plan), "claim");
-      await saveState(st);
+      await saveState(st, accountId);
     }
     process.exitCode = 0;
     return;
@@ -724,12 +764,16 @@ function usage(toStderr = false) {
 
 const [cmd, ...rest] = process.argv.slice(2);
 if (cmd === "--help" || cmd === "-h") usage(); // 主动求助走 stdout，exit 0
-else if (cmd === "status") await cmdStatus();
-else if (cmd === "pending") await cmdPending();
-else if (cmd === "active") await cmdActive();
-else if (cmd === "configs") await cmdConfigs();
-else if (cmd === "claim") await cmdClaim(rest);
-else {
+else if (cmd === "status" || cmd === "pending" || cmd === "active" || cmd === "configs" || cmd === "claim") {
+  // 一次性迁移旧版本数据（幂等；仅复制不删除旧文件，见 paths.mjs ensureMigrated）。
+  // 任何会读写本地状态的命令都先跑一次，保证升级后第一个执行的入口就完成布局切换
+  ensureMigrated();
+  if (cmd === "status") await cmdStatus();
+  else if (cmd === "pending") await cmdPending();
+  else if (cmd === "active") await cmdActive();
+  else if (cmd === "configs") await cmdConfigs();
+  else await cmdClaim(rest);
+} else {
   usage(true); // 缺命令/未知命令走 stderr，exit 1（管道写是异步，process.exit 会丢缓冲，设 exitCode 自然退出）
   console.error(`[claim] ${cmd === undefined ? "缺少命令" : `未知命令: ${cmd}`}`);
   process.exitCode = 1;

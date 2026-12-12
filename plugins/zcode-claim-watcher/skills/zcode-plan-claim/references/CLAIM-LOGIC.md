@@ -32,7 +32,7 @@
 
 ## 2. 凭证
 
-文件：`~/.zcode/v2/credentials.json`（Windows 即 `%USERPROFILE%\.zcode\v2\credentials.json`）
+文件：`<数据根>/.zcode/v2/credentials.json`，其中数据根 = `ZCODE_DATA_BASE_DIR`（表示 `.zcode` 的父目录），未设置或为空白时回退主目录。Windows 默认即 `%USERPROFILE%\.zcode\v2\credentials.json`；本机若客户端设置了 `ZCODE_DATA_BASE_DIR`，实际路径随之前移（例如 `D:\ProgramData\ZCode\.zcode\v2\credentials.json`）。
 
 凭证值有两种格式（客户端 3.18.x 起默认写 enc:v2，全文件所有条目统一同一种）：
 
@@ -78,7 +78,7 @@
   "cipher bridge" 委托主进程加解密，密钥不出主进程
 - ⚠️ `billing/claim` 只认 `zcodejwttoken`。`oauth:bigmodel:access_token`（同样可解密成功、同样是 JWT 格式）
   会得到 401 空响应体。两种 token 前缀都是 `eyJ`，注意区分。
-- 设备标识：`~/.zcode/v2/telemetry-state.json` → `deviceMid`
+- 设备标识：`<数据根>/.zcode/v2/telemetry-state.json` → `deviceMid`（设备级，换账号不变）
 - 安全约束：明文 JWT 只应在本机内存中出现，仅发送给 `zcode.z.ai`；日志与输出中不得打印；
   钥匙串密钥同理（脚本中指纹校验只输出布尔，密钥串本身不落日志）
 
@@ -159,8 +159,12 @@ Body: {"plan_id":"<planId>"}
 ### 3.6 本地状态与一站式 status（查询活动状态的唯一权威入口）
 
 `node claim.mjs status` 以 marketing/touch 活动卡片为唯一权威判定源，current 生效列表与本地状态文件
-`~/.zcode/zcode-plan-claim-state.json`（`ZCODE_CLAIM_STATE_FILE` 可覆盖；只存套餐元数据，不含任何凭证）
-仅作辅助：
+`<数据根>/.zcode/zcode-claim-watcher/accounts/<accountId>/zcode-plan-claim-state.json`
+（`ZCODE_CLAIM_STATE_FILE` 可覆盖；只存套餐元数据，不含任何凭证）仅作辅助：
+
+- 账号标识取解出 JWT payload 的 `sub`（缺失取 `user_id`）：状态按账号分目录，切换登录账号后
+  各自的已领取记录互不可见，避免把另一账号的活动误判为已领取
+- 解密失败时依次回退"上次成功解析的账号 → `_unknown`"，`_unknown` 表示本次记录归属不明
 
 - current 出现过 / claim 成功响应中的套餐 → 记 `claimedAt`（确证"已领取"）
 - marketing/touch 卡片中的 `claim_zcode_plan` 套餐 → 记 sighting（`discoveredAt`，`pending` 依赖此字段）
@@ -262,8 +266,10 @@ initAliyunCaptcha({
 | `ZCODE_API_BASE` | `https://zcode.z.ai` | 指向本地 mock（`tests/mock-claim-test.mjs` 即依赖此项） |
 | `ZCODE_APP_VERSION` | 动态解析 | 任意合法 `x.y[.z[.w]]` 格式硬覆盖（跳过探测，测试确定性用） |
 | `ZCODE_PLATFORM` | `windows` | 请求头 `X-Platform` |
-| `ZCODE_CREDENTIALS_FILE` | `~/.zcode/v2/credentials.json` | 使用备用凭证文件 |
-| `ZCODE_TELEMETRY_FILE` | `~/.zcode/v2/telemetry-state.json` | 使用备用设备标识文件 |
+| `ZCODE_DATA_BASE_DIR` | 主目录 | 数据根（`.zcode` 的父目录）；设置后凭证、telemetry、状态文件整体前移 |
+| `ZCODE_CREDENTIALS_FILE` | `<数据根>/.zcode/v2/credentials.json` | 使用备用凭证文件 |
+| `ZCODE_TELEMETRY_FILE` | `<数据根>/.zcode/v2/telemetry-state.json` | 使用备用设备标识文件 |
+| `ZCODE_CLAIM_STATE_FILE` | `<数据根>/.zcode/zcode-claim-watcher/accounts/<accountId>/zcode-plan-claim-state.json` | 指定状态文件；设置后进入单账号模式（不再按账号分目录） |
 | `ZCODE_CREDENTIAL_SECRET` | fallback 派生串 | 凭证加密密钥的自定义来源（见 §2） |
 | `ZCODE_CAPTCHA_REGION` | `cn` | 请求头 `X-Aliyun-Captcha-Verify-Region` |
 

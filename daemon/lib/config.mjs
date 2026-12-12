@@ -1,5 +1,6 @@
 // 配置加载与校验（纯函数，便于单元测试）
-// 配置文件：~/.zcode/zcode-claim-watcher.json（经 ZCODE_CLAIM_WATCHER_CONFIG 可覆盖）
+// 配置文件：<数据根>/.zcode/zcode-claim-watcher.json（数据根 = ZCODE_DATA_BASE_DIR，缺省主目录；
+// 经 ZCODE_CLAIM_WATCHER_CONFIG 可覆盖）。配置属机器级偏好，不随登录账号切换（见 lib/paths.mjs）
 export const DEFAULT_CONFIG = Object.freeze({
   enabled: true,
   intervalMinutes: 10,

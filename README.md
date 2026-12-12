@@ -87,7 +87,19 @@ MCP 工具（ZCode 会话内直接可用）：
 | `check_now` | 立即执行一轮检查，不受开关与时间窗限制 |
 | `notify_send` | 主动推送一条通知；可选 `channel`：`weixin`/`feishu`/`all`，缺省用配置默认渠道 |
 
-数据文件：历史 `~/.zcode/zcode-claim-watcher-history.jsonl`（保留 7 天且 ≤1000 行）、日志 `~/.zcode/zcode-claim-watcher.log`、pid 记录 `~/.zcode/zcode-claim-daemon.json`。
+数据根：`ZCODE_DATA_BASE_DIR`（表示 `.zcode` 的父目录，与客户端口径一致；未设置时用主目录）。以下路径均相对它：
+
+| 文件 | 位置 | 是否按账号 |
+|---|---|---|
+| 配置 | `.zcode/zcode-claim-watcher.json` | 否（机器级） |
+| 日志 | `.zcode/zcode-claim-watcher.log` | 否（行内带 `account=`） |
+| pid | `.zcode/zcode-claim-daemon.json` | 否（端口即单实例锁） |
+| 领取状态 | `.zcode/zcode-claim-watcher/accounts/<accountId>/zcode-plan-claim-state.json` | **是** |
+| 轮询历史 | `.zcode/zcode-claim-watcher/accounts/<accountId>/history.jsonl`（7 天且 ≤1000 行） | **是** |
+
+`accounts/<accountId>/` 以 JWT 主体（`sub`/`user_id`）命名，同机切换账号时互不干扰；`watcher_status` 会报告当前账号与全部已知账号。
+
+**BREAKING（0.3.0）**：早期版本把这些文件直接放在 `~/.zcode/` 下。升级后首次运行会自动迁移——共享配置复制到新根，旧状态与旧历史因无法证明归属某账号而进入 `accounts/_unknown/`。旧文件一律保留不删，回滚只需降回旧版本。
 
 ### 为什么只提醒、不自动领取？
 

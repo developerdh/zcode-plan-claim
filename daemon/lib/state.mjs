@@ -1,11 +1,14 @@
-// 共享状态文件（与 claim.mjs 同一文件 ~/.zcode/zcode-plan-claim-state.json）
-// 记录已领取/终态套餐、通知去重与失败冷却，用于跨轮次判定
+// 共享状态文件（与 claim.mjs 同一布局 <zcodeRoot>/zcode-claim-watcher/accounts/<accountId>/）
+// 记录已领取/终态套餐、通知去重与失败冷却，用于跨轮次判定。
+// 账号隔离：状态里全是 planId 级语义（是否已领取、是否已通知），不同账号必须各存一份——
+// 否则切号后 alreadyHandled 会把另一账号的活动误判为已领取，导致漏提醒。
 import { readFile, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { ensureAccountDir, stateFile, UNKNOWN_ACCOUNT } from "./paths.mjs";
 
-export function statePath() {
-  return process.env.ZCODE_CLAIM_STATE_FILE ?? join(homedir(), ".zcode", "zcode-plan-claim-state.json");
+// accountId 由调用方在入口解析一次后下传（见 openspec change account-scoped-state）：
+// 一轮检查内读与写必须落同一账号目录，不能让底层各自重新解析
+export function statePath(accountId = UNKNOWN_ACCOUNT, env = process.env) {
+  return stateFile(accountId, env);
 }
 
 export async function loadState(file = statePath()) {
@@ -34,6 +37,16 @@ export async function saveState(state, file = statePath()) {
   } catch {
     return false;
   }
+}
+
+// 带账号语义的读写：目录（含 meta.json）在写入前确保存在
+export async function loadAccountState(accountId, env = process.env) {
+  return loadState(statePath(accountId, env));
+}
+
+export async function saveAccountState(state, accountId, env = process.env) {
+  ensureAccountDir(accountId, env);
+  return saveState(state, statePath(accountId, env));
 }
 
 export function alreadyHandled(state, planId) {
